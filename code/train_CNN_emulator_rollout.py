@@ -39,39 +39,43 @@ n_vertical = 100  # number of vertical layers
 
 # --------------------------------------------------------------- key functions
 
-def residual_block(x, filters, kernel_size=5):
+def residual_block(x, filters, kernel_size=5, dropout_rate=0.1):
     h = layers.Conv1D(filters, kernel_size, padding='same')(x)
     h = layers.Activation('gelu')(h)
+    h = layers.SpatialDropout1D(dropout_rate)(h)  # drop whole feature maps
     h = layers.Conv1D(filters, kernel_size, padding='same')(h)
+    h = layers.LayerNormalization()(h)             # stabilises deep residual stacks
     return layers.Add()([x, h])
 
-def build_model(depth=n_vertical, n_vars=number_state_variables, n_forcing=number_forcing_variables):
-    # Inputs
+def build_model(depth=n_vertical, n_vars=number_state_variables,
+                n_forcing=number_forcing_variables, dropout_rate=0.1):
     state_input = layers.Input(shape=(depth, n_vars))
     forcing_input = layers.Input(shape=(n_forcing,))
 
-    # Broadcast forcing to depth
     f = layers.RepeatVector(depth)(forcing_input)
-
-    # Concatenate state + forcing
     x = layers.Concatenate(axis=-1)([state_input, f])
 
     # Initial projection
     x = layers.Conv1D(128, 5, padding='same')(x)
 
-    # Residual blocks
+    # Residual trunk with dropout inside each block
     for _ in range(6):
-        x = residual_block(x, 128)
+        x = residual_block(x, 128, dropout_rate=dropout_rate)
 
-    # Output: tendency
+    # --- new: cross-depth dense bottleneck ---
+    # Permute to (batch, features, depth) so Dense operates across depth
+    x = layers.Permute((2, 1))(x)                 # [B, 128, 100]
+    x = layers.Dense(64, activation='gelu')(x)     # compress depth
+    x = layers.Dropout(dropout_rate)(x)
+    x = layers.Dense(depth, activation='linear')(x) # restore depth
+    x = layers.Permute((2, 1))(x)                  # back to [B, 100, 128]
+
+    # Output tendency
     dx = layers.Conv1D(n_vars, 1, padding='same')(x)
 
-    # Residual update
     output = layers.Add()([state_input, dx])
 
     return models.Model(inputs=[state_input, forcing_input], outputs=output)
-
-
     
 def make_sequences(data, forcing, K):
     X0, F_seq, Y_seq = [], [], []
@@ -230,7 +234,7 @@ for ens in range(0,15):
     optimizer = tf.keras.optimizers.Adam(1e-3, clipnorm=1.0)
 
     batch_size = 32
-    epochs = 20
+    epochs = 50
 
     for K in [10]:
 
@@ -244,7 +248,7 @@ for ens in range(0,15):
         X0_val,   F_val,   Y_val   = X0[split:], F_seq[split:], Y_seq[split:]
 
         best_val_loss = np.inf
-        patience = 5         # stop if no improvement in 5 epochs
+        patience = 10         # stop if no improvement in 5 epochs
         wait = 0
 
         for epoch in range(epochs):
